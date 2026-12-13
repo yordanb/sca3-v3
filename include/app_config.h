@@ -9,10 +9,8 @@ static constexpr uint8_t SLOT_COUNT = 4;
 static constexpr uint8_t I2C_SDA = 21;
 static constexpr uint8_t I2C_SCL = 22;
 
-// ================= SPI =================
-static constexpr uint8_t SPI_SCK = 18;
-static constexpr uint8_t SPI_MISO = 19;
-static constexpr uint8_t SPI_MOSI = 23;
+// Catatan: pin SPI VSPI default ESP32 (SCK=18, MISO=19, MOSI=23) dipakai
+// Adafruit MAX31856 secara bawaan; tidak perlu konstanta sendiri.
 
 // ================= MAX31856 CS =================
 static constexpr uint8_t MAX31856_CS[SLOT_COUNT] = {5, 17, 16, 4};
@@ -20,6 +18,15 @@ static constexpr uint8_t MAX31856_CS[SLOT_COUNT] = {5, 17, 16, 4};
 // ================= ADS1115 =================
 static constexpr uint8_t ADS_ADDR_ACS = 0x48;
 static constexpr uint8_t ADS_ADDR_PRES = 0x49;
+
+// ================= MQTT Topics =================
+// Topik dibangun runtime: {TOPIC_PREFIX}{mqttClientId}/{telemetry|control|status|event}
+// mqttClientId berasal dari secrets.h (per-device), jadi tiap unit unik.
+// Contoh clientId "esp32_001" -> "/aira/sca3/esp32_001/telemetry"
+static constexpr const char *TOPIC_PREFIX = "/aira/sca3/";
+
+// ================= Job Limits =================
+static constexpr uint32_t MAX_DURATION_S = 86400UL; // 24 jam
 
 // ================= Runtime Config =================
 struct AppConfig
@@ -32,11 +39,6 @@ struct AppConfig
     const char *mqttClientId;
     const char *mqttUser;
     const char *mqttPass;
-
-    const char *topicTelemetry;
-    const char *topicControl;
-    const char *topicStatus;
-    const char *topicEvent;
 
     float maxTempC;
     float maxCurrentA;

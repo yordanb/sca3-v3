@@ -11,21 +11,7 @@ const AppConfig g_cfg = {
     .mqttUser = MQTT_USER,
     .mqttPass = MQTT_PASS,
 
-    // private
-    /*
-    .topicTelemetry = "/esp32/heater/telemetry",
-    .topicControl = "/esp32/heater/control",
-    .topicStatus = "/esp32/heater/status",
-    .topicEvent = "/esp32/heater/event",
-    */
-
-    // public
-    
-    .topicTelemetry = "/aira/sca3/esp32_001/telemetry",
-    .topicControl = "/aira/sca3/esp32_001/control",
-    .topicStatus = "/aira/sca3/esp32_001/status",
-    .topicEvent = "/aira/sca3/esp32_001/event",
-    
+    // Topik MQTT dibangun runtime dari TOPIC_PREFIX + mqttClientId (lihat main.cpp buildTopics()).
 
     .maxTempC = 250.0f,
     .maxCurrentA = 18.0f,

@@ -13,7 +13,8 @@ typedef enum {
 #endif
 
 #ifndef LOG_LEVEL_CURRENT
-#define LOG_LEVEL_CURRENT LOG_LEVEL_DEBUG
+// Default production INFO. Debug diaktifkan via build flag: -DLOG_LEVEL_CURRENT=LOG_LEVEL_DEBUG
+#define LOG_LEVEL_CURRENT LOG_LEVEL_INFO
 #endif
 
 void log_init(unsigned long baud = 115200);

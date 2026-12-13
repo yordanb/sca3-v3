@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include "esp_task_wdt.h"
 #include "actuatorTask.h"
 #include "app_shared.h"
 #include "app_config.h"
@@ -57,14 +58,17 @@ bool actuatorRequestAllOff()
 void actuatorTask(void *pvParameters)
 {
     (void)pvParameters;
+    esp_task_wdt_add(nullptr);
     actuator_cmd_t cmd{};
 
     for (;;)
     {
-        if (xQueueReceive(actuatorQueue, &cmd, portMAX_DELAY) != pdTRUE)
+        if (xQueueReceive(actuatorQueue, &cmd, pdMS_TO_TICKS(500)) != pdTRUE)
         {
+            esp_task_wdt_reset();
             continue;
         }
+        esp_task_wdt_reset();
 
         bool simMode = isSimulationMode();
 

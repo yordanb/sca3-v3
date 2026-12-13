@@ -10,9 +10,12 @@ enum fault_code_t : uint8_t {
     FAULT_OVERCURRENT,
     FAULT_SENSOR_LOST,
     FAULT_PRESSURE_HIGH,
+    // Nilai berikut reserved (belum dipakai) — jangan ubah urutan demi kompatibilitas NVS.
     FAULT_DOOR_OPEN,
     FAULT_TIMER_STALL,
-    FAULT_INTERNAL
+    FAULT_INTERNAL,
+    // Ditambahkan di akhir agar nilai code lama di NVS tetap valid.
+    FAULT_SSR_WELDED
 };
 
 enum fault_severity_t : uint8_t {

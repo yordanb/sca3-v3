@@ -8,6 +8,8 @@
 #include <Adafruit_MAX31856.h>
 #include "nvs_flash.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
+#include "esp_idf_version.h"
 
 #include "app_config.h"
 #include "app_shared.h"
@@ -24,6 +26,58 @@ static Adafruit_MAX31856 *thermos[SLOT_COUNT] = {nullptr, nullptr, nullptr, null
 static WiFiClient wifiClient;
 static PubSubClient mqttClient(wifiClient);
 static Preferences prefs;
+
+// Topik MQTT dinamis dari clientId per-device (secrets.h).
+static char g_topicTelemetry[96] = "";
+static char g_topicControl[96] = "";
+static char g_topicStatus[96] = "";
+static char g_topicEvent[96] = "";
+static char g_willPayload[96] = "";
+
+static void buildTopics()
+{
+    char safeId[48];
+    const char *src = g_cfg.mqttClientId ? g_cfg.mqttClientId : "unknown";
+    size_t n = 0;
+    for (size_t i = 0; src[i] && n < sizeof(safeId) - 1; ++i)
+    {
+        char c = src[i];
+        safeId[n++] = (c == '/' || c == ' ' || c == '#') ? '_' : c;
+    }
+    safeId[n] = '\0';
+    if (n == 0)
+    {
+        snprintf(safeId, sizeof(safeId), "unknown");
+    }
+
+    snprintf(g_topicTelemetry, sizeof(g_topicTelemetry), "%s%s/telemetry", TOPIC_PREFIX, safeId);
+    snprintf(g_topicControl, sizeof(g_topicControl), "%s%s/control", TOPIC_PREFIX, safeId);
+    snprintf(g_topicStatus, sizeof(g_topicStatus), "%s%s/status", TOPIC_PREFIX, safeId);
+    snprintf(g_topicEvent, sizeof(g_topicEvent), "%s%s/event", TOPIC_PREFIX, safeId);
+    snprintf(g_willPayload, sizeof(g_willPayload), "{\"evt\":\"offline\",\"esp_id\":\"%s\"}", safeId);
+}
+
+static void watchDogInit()
+{
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+    const esp_task_wdt_config_t wdtCfg = {
+        .timeout_ms = 5000,
+        .idle_core_mask = 0,
+        .trigger_panic = true,
+    };
+    esp_err_t err = esp_task_wdt_init(&wdtCfg);
+#else
+    esp_err_t err = esp_task_wdt_init(5000, true);
+#endif
+    if (err == ESP_OK)
+    {
+        LOGI("BOOT", "task watchdog init ok timeout=5000ms");
+    }
+    else
+    {
+        LOGW("BOOT", "task watchdog init failed err=%d", static_cast<int>(err));
+    }
+}
 
 static const char *PREF_NAMESPACE = "calib";
 static const float OFFSET_MV_LIMIT = 1000.0f;
@@ -79,21 +133,6 @@ static void updateSimulatedSensors()
     }
 }
 
-static const char *modeToStr(system_mode_t mode)
-{
-    switch (mode)
-    {
-    case MODE_PRODUCTION:
-        return "production";
-    case MODE_MAINTENANCE:
-        return "maintenance";
-    case MODE_SIMULATION:
-        return "simulation";
-    default:
-        return "unknown";
-    }
-}
-
 static float adsToVoltage(int16_t raw)
 {
     return raw * ADS_LSB_V;
@@ -145,6 +184,7 @@ static const char *wifiStatusToStr(wl_status_t s)
 }
 
 static bool g_wifiStarted = false;
+static uint32_t g_lastWifiBeginMs = 0;
 
 static const char *resetReasonToStr(esp_reset_reason_t r)
 {
@@ -335,45 +375,31 @@ static bool resetCalibrationOffset(uint8_t ch)
 
 static void setupWiFi()
 {
-    WiFi.mode(WIFI_STA);
-
+    // Non-blocking: mulai koneksi bila belum, atau ulangi begin() bila putus
+    // (backoff 5 detik). Pemanggil (telemetry task) memanggil berkala.
     if (WiFi.status() == WL_CONNECTED)
+    {
+        return;
+    }
+
+    uint32_t now = millis();
+    if (g_wifiStarted && (now - g_lastWifiBeginMs < 5000UL))
     {
         return;
     }
 
     if (!g_wifiStarted)
     {
-        WiFi.begin(g_cfg.wifiSsid, g_cfg.wifiPass);
-        g_wifiStarted = true;
-        LOGI("NET", "WiFi begin ssid=%s", g_cfg.wifiSsid);
+        WiFi.mode(WIFI_STA);
     }
 
-    for (int i = 0; i < 10 && WiFi.status() != WL_CONNECTED; ++i)
-    {
-        delay(500);
-        wl_status_t st = static_cast<wl_status_t>(WiFi.status());
-        LOGD("NET", "waiting WiFi attempt=%d status=%d(%s)",
-             i + 1,
-             static_cast<int>(st),
-             wifiStatusToStr(st));
-    }
-
-    wl_status_t st = static_cast<wl_status_t>(WiFi.status());
-    if (st == WL_CONNECTED)
-    {
-        LOGI("NET", "WiFi connected ip=%s", WiFi.localIP().toString().c_str());
-        logNetworkSummary("NET");
-    }
-    else
-    {
-        LOGW("NET", "WiFi not ready status=%d(%s)",
-             static_cast<int>(st),
-             wifiStatusToStr(st));
-    }
+    WiFi.begin(g_cfg.wifiSsid, g_cfg.wifiPass);
+    g_wifiStarted = true;
+    g_lastWifiBeginMs = now;
+    LOGI("NET", "WiFi begin ssid=%s", g_cfg.wifiSsid);
 }
 
-static bool publishJson(const char *topic, JsonDocument &doc)
+static bool publishJson(const char *topic, JsonDocument &doc, bool retained = false)
 {
     if (!mqttClient.connected())
     {
@@ -393,12 +419,13 @@ static bool publishJson(const char *topic, JsonDocument &doc)
     }
 
     size_t n = serializeJson(doc, buf, sizeof(buf));
-    bool ok = mqttClient.publish(topic, buf, n);
+    bool ok = mqttClient.publish(topic, reinterpret_cast<const uint8_t *>(buf), n, retained);
 
-    LOGI("MQTT", "publish topic=%s len=%u ok=%u",
+    LOGD("MQTT", "publish topic=%s len=%u ok=%u retained=%u",
          topic,
          static_cast<unsigned>(n),
-         ok ? 1 : 0);
+         ok ? 1 : 0,
+         retained ? 1 : 0);
 
     return ok;
 }
@@ -418,7 +445,7 @@ static void publishHeartbeat()
     doc["uptime_ms"] = millis();
     doc["freeHeap"] = esp_get_free_heap_size();
 
-    publishJson(g_cfg.topicStatus, doc);
+    publishJson(g_topicStatus, doc, true);
 }
 
 static void publishTelemetry()
@@ -469,7 +496,7 @@ static void publishTelemetry()
         remaining.add(snap.jobs[i].remainingMs);
     }
 
-    publishJson(g_cfg.topicTelemetry, doc);
+    publishJson(g_topicTelemetry, doc);
 }
 
 static void publishFaultStatus()
@@ -483,11 +510,12 @@ static void publishFaultStatus()
     doc["esp_id"] = g_cfg.mqttClientId;
     doc["code"] = static_cast<uint8_t>(f.code);
     doc["scope"] = static_cast<uint8_t>(f.scope);
+    doc["severity"] = static_cast<uint8_t>(f.severity);
     doc["slot"] = f.slot;
     doc["source"] = f.source;
     doc["timestamp_ms"] = f.timestamp;
 
-    publishJson(g_cfg.topicEvent, doc);
+    publishJson(g_topicEvent, doc);
 }
 
 static void mqttReconnectIfNeeded()
@@ -511,17 +539,19 @@ static void mqttReconnectIfNeeded()
          g_cfg.mqttHost,
          static_cast<unsigned>(g_cfg.mqttPort));
 
-    if (mqttClient.connect(g_cfg.mqttClientId, g_cfg.mqttUser, g_cfg.mqttPass))
+    // Last-Will: broker publish "offline" (retained) bila koneksi putus tak wajar.
+    if (mqttClient.connect(g_cfg.mqttClientId, g_cfg.mqttUser, g_cfg.mqttPass,
+                           g_topicStatus, 0, true, g_willPayload))
     {
-        LOGI("MQTT", "connected broker=%s topic=%s", g_cfg.mqttHost, g_cfg.topicControl);
-        mqttClient.subscribe(g_cfg.topicControl);
+        LOGI("MQTT", "connected broker=%s topic=%s", g_cfg.mqttHost, g_topicControl);
+        mqttClient.subscribe(g_topicControl);
         logMqttSummary();
 
         JsonDocument boot;
         boot["evt"] = "boot";
         boot["esp_id"] = g_cfg.mqttClientId;
         boot["ip"] = WiFi.localIP().toString();
-        publishJson(g_cfg.topicStatus, boot);
+        publishJson(g_topicStatus, boot, true);
     }
     else
     {
@@ -534,6 +564,36 @@ static bool enqueueCommand(const event_t &evt)
     return xQueueSend(eventQueue, &evt, pdMS_TO_TICKS(20)) == pdTRUE;
 }
 
+static const char *cmdTypeToStr(cmd_type_t cmd)
+{
+    switch (cmd)
+    {
+    case CMD_START: return "start";
+    case CMD_STOP: return "stop";
+    case CMD_SET_MODE: return "set_mode";
+    case CMD_RESET_FAULT: return "reset_fault";
+    default: return "unknown";
+    }
+}
+
+static const char *ackReasonToStr(cmd_ack_reason_t r)
+{
+    switch (r)
+    {
+    case ACK_OK: return "ok";
+    case ACK_INVALID_PARAM: return "invalid_param";
+    case ACK_FAULT_ACTIVE: return "fault_active";
+    case ACK_ALREADY_RUNNING: return "already_running";
+    case ACK_NOT_RUNNING: return "not_running";
+    case ACK_POWER_BUDGET: return "power_budget";
+    case ACK_ANY_RUNNING: return "any_running";
+    case ACK_NO_FAULT: return "no_fault";
+    case ACK_QUEUE_FULL: return "queue_full";
+    case ACK_BUSY: return "busy";
+    default: return "unknown";
+    }
+}
+
 static void publishCmdAck(const char *cmd, bool accepted, const char *reason, int slot = -1)
 {
     JsonDocument doc;
@@ -544,7 +604,7 @@ static void publishCmdAck(const char *cmd, bool accepted, const char *reason, in
     doc["slot"] = slot;
     doc["esp_id"] = g_cfg.mqttClientId;
 
-    publishJson(g_cfg.topicEvent, doc);
+    publishJson(g_topicEvent, doc);
 }
 
 static void mqttCallback(char *topic, byte *payload, unsigned int length)
@@ -572,16 +632,21 @@ static void mqttCallback(char *topic, byte *payload, unsigned int length)
     if (!strcmp(cmd, "start"))
     {
         evt.type = EVT_CMD_START;
-        evt.durationMs = (doc["duration_s"] | 0) * 1000UL;
+        int32_t durS = doc["duration_s"] | 0;
 
-        if (evt.slot < 0 || evt.slot >= SLOT_COUNT || evt.durationMs == 0)
+        if (evt.slot < 0 || evt.slot >= SLOT_COUNT || durS <= 0 ||
+            durS > static_cast<int32_t>(MAX_DURATION_S))
         {
             publishCmdAck(cmd, false, "invalid_param", evt.slot);
             return;
         }
+        evt.durationMs = static_cast<uint32_t>(durS) * 1000UL;
 
-        bool ok = enqueueCommand(evt);
-        publishCmdAck(cmd, ok, ok ? "queued" : "queue_full", evt.slot);
+        if (!enqueueCommand(evt))
+        {
+            publishCmdAck(cmd, false, "queue_full", evt.slot);
+        }
+        // Ack applied/rejected dikirim FSM lewat ackQueue.
         return;
     }
 
@@ -595,8 +660,11 @@ static void mqttCallback(char *topic, byte *payload, unsigned int length)
             return;
         }
 
-        bool ok = enqueueCommand(evt);
-        publishCmdAck(cmd, ok, ok ? "queued" : "queue_full", evt.slot);
+        if (!enqueueCommand(evt))
+        {
+            publishCmdAck(cmd, false, "queue_full", evt.slot);
+        }
+        // Ack applied/rejected dikirim FSM lewat ackQueue.
         return;
     }
 
@@ -629,8 +697,11 @@ static void mqttCallback(char *topic, byte *payload, unsigned int length)
             return;
         }
 
-        bool ok = enqueueCommand(evt);
-        publishCmdAck(cmd, ok, ok ? "queued" : "queue_full");
+        if (!enqueueCommand(evt))
+        {
+            publishCmdAck(cmd, false, "queue_full");
+        }
+        // Ack applied/rejected dikirim FSM lewat ackQueue.
         return;
     }
 
@@ -638,8 +709,11 @@ static void mqttCallback(char *topic, byte *payload, unsigned int length)
     {
         evt.type = EVT_CMD_RESET_FAULT;
 
-        bool ok = enqueueCommand(evt);
-        publishCmdAck(cmd, ok, ok ? "queued" : "queue_full");
+        if (!enqueueCommand(evt))
+        {
+            publishCmdAck(cmd, false, "queue_full");
+        }
+        // Ack applied/rejected dikirim FSM lewat ackQueue.
         return;
     }
 
@@ -677,10 +751,12 @@ static void mqttCallback(char *topic, byte *payload, unsigned int length)
 static void core1SensorTask(void *pvParameters)
 {
     (void)pvParameters;
+    esp_task_wdt_add(nullptr);
     static uint8_t tcDbgDiv = 0;
 
     for (;;)
     {
+        esp_task_wdt_reset();
         MachineSnapshot snap{};
         bool haveSnap = appGetSnapshot(&snap, pdMS_TO_TICKS(20));
         bool simMode = haveSnap && (snap.systemMode == MODE_SIMULATION);
@@ -761,7 +837,7 @@ static void core1SensorTask(void *pvParameters)
 
                 bool tempsFinite = !isnan(tcTemp) && !isnan(cjTemp);
                 bool tcRangeOk = (tcTemp >= -50.0f && tcTemp <= 500.0f);
-                bool cjRangeOk = (cjTemp >= 5.0f && cjTemp <= 85.0f);
+                bool cjRangeOk = (cjTemp >= -20.0f && cjTemp <= 100.0f);
 
                 bool tcLooksZero = fabsf(tcTemp) < 0.01f;
                 bool cjLooksZero = fabsf(cjTemp) < 0.01f;
@@ -806,7 +882,7 @@ static void core1SensorTask(void *pvParameters)
                 g_lastCjTemp[i] = cjTemp;
 
                 bool zeroPatternPersistent = (g_tcZeroStreak[i] >= 5) || (g_cjZeroStreak[i] >= 5);
-                bool stuckPersistent = (g_stuckStreak[i] >= 20);
+                bool stuckPersistent = (g_stuckStreak[i] >= 50); // ~10 detik nilai identik
 
                 valid = (faultFlags == 0) &&
                         tempsFinite &&
@@ -853,12 +929,15 @@ static void core1SensorTask(void *pvParameters)
 static void timerTickTask(void *pvParameters)
 {
     (void)pvParameters;
+    esp_task_wdt_add(nullptr);
     static bool expiredSent[SLOT_COUNT] = {false, false, false, false};
 
     for (;;)
     {
+        esp_task_wdt_reset();
         if (xSemaphoreTake(sharedMutex, pdMS_TO_TICKS(20)))
         {
+            uint32_t now = millis();
             for (uint8_t i = 0; i < SLOT_COUNT; ++i)
             {
                 if (g_app.jobs[i].state != JOB_RUNNING)
@@ -867,9 +946,11 @@ static void timerTickTask(void *pvParameters)
                     continue;
                 }
 
-                if (g_app.jobs[i].remainingMs > 200)
+                // Sisa waktu dihitung dari deadline endMs (wrap-safe) — tanpa drift.
+                int32_t remaining = static_cast<int32_t>(g_app.jobs[i].endMs - now);
+                if (remaining > 0)
                 {
-                    g_app.jobs[i].remainingMs -= 200;
+                    g_app.jobs[i].remainingMs = static_cast<uint32_t>(remaining);
                 }
                 else
                 {
@@ -898,6 +979,7 @@ static void timerTickTask(void *pvParameters)
 static void telemetryAndControlTask(void *pvParameters)
 {
     (void)pvParameters;
+    esp_task_wdt_add(nullptr);
 
     uint32_t lastTelemetryMs = 0;
     uint32_t lastHeartbeatMs = 0;
@@ -909,6 +991,7 @@ static void telemetryAndControlTask(void *pvParameters)
 
     for (;;)
     {
+        esp_task_wdt_reset();
         uint32_t now = millis();
 
         if (WiFi.status() != WL_CONNECTED && now - lastWifiRetryMs >= 5000)
@@ -931,7 +1014,7 @@ static void telemetryAndControlTask(void *pvParameters)
             if (now - lastGateLogMs >= 2000)
             {
                 lastGateLogMs = now;
-                LOGI("MQTT", "telemetry gate anyRunning=%u mode=%s machineState=%u",
+                LOGD("MQTT", "telemetry gate anyRunning=%u mode=%s machineState=%u",
                      snap.anyRunning ? 1 : 0,
                      modeToStr(snap.systemMode),
                      static_cast<unsigned>(snap.machineState));
@@ -939,7 +1022,7 @@ static void telemetryAndControlTask(void *pvParameters)
 
             if (snap.anyRunning && now - lastTelemetryMs >= g_cfg.telemetryIntervalRunningMs)
             {
-                LOGI("MQTT", "telemetry trigger anyRunning=%u mode=%s",
+                LOGD("MQTT", "telemetry trigger anyRunning=%u mode=%s",
                      snap.anyRunning ? 1 : 0,
                      modeToStr(snap.systemMode));
                 publishTelemetry();
@@ -948,7 +1031,7 @@ static void telemetryAndControlTask(void *pvParameters)
 
             if (!snap.anyRunning && now - lastHeartbeatMs >= g_cfg.heartbeatIntervalIdleMs)
             {
-                LOGI("MQTT", "heartbeat trigger anyRunning=%u mode=%s",
+                LOGD("MQTT", "heartbeat trigger anyRunning=%u mode=%s",
                      snap.anyRunning ? 1 : 0,
                      modeToStr(snap.systemMode));
                 publishHeartbeat();
@@ -960,6 +1043,13 @@ static void telemetryAndControlTask(void *pvParameters)
                 logRuntimeSensorSummary();
                 lastSensorSummaryMs = now;
             }
+        }
+
+        cmd_ack_t ack{};
+        while (xQueueReceive(ackQueue, &ack, 0) == pdTRUE)
+        {
+            publishCmdAck(cmdTypeToStr(ack.cmd), ack.accepted,
+                          ackReasonToStr(ack.reason), ack.slot);
         }
 
         bool faultActive = fault_is_active();
@@ -1005,6 +1095,7 @@ static void createTaskOrHalt(TaskFunction_t fn,
 void setup()
 {
     log_init(115200);
+    buildTopics();
 
     esp_reset_reason_t rr = esp_reset_reason();
     LOGI("BOOT", "startup begin");
@@ -1095,12 +1186,18 @@ void setup()
     LOGI("BOOT", "mqtt buffer size=%u", 1024U);
     
     LOGI("BOOT", "topics control=%s telemetry=%s status=%s event=%s",
-         g_cfg.topicControl,
-         g_cfg.topicTelemetry,
-         g_cfg.topicStatus,
-         g_cfg.topicEvent);
+         g_topicControl,
+         g_topicTelemetry,
+         g_topicStatus,
+         g_topicEvent);
 
     logNetworkSummary("BOOT");
+
+    // Restore fault SEBELUM task jalan agar tidak ada jendela job jalan tanpa latch.
+    faultRestoreFromNVS();
+    LOGI("BOOT", "fault restore checked");
+
+    watchDogInit();
 
     createTaskOrHalt(actuatorTask, "Actuator", 4096, 4, 0);
     createTaskOrHalt(stateMachineTask, "StateMachine", 6144, 3, 0);
@@ -1109,11 +1206,7 @@ void setup()
     createTaskOrHalt(core1SensorTask, "Sensors", 8192, 1, 1);
     createTaskOrHalt(telemetryAndControlTask, "MQTT", 12288, 1, 0);
 
-    faultRestoreFromNVS();
-    LOGI("BOOT", "fault restore checked");
-
-    // setupWiFi();
-    // logNetworkSummary("BOOT");
+    setupWiFi(); // non-blocking; telemetry task retry berkala bila putus
     LOGI("BOOT", "startup complete");
 }
 

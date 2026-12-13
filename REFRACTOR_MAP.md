@@ -14,7 +14,7 @@
 - src/stateMachineTask.cpp
 
 ## New files added
-- src/app_config.h
+- include/app_config.h
 - src/app_config.cpp
 - src/app_state.cpp
 - src/fault_persist.h
